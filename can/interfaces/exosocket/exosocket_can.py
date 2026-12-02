@@ -8,6 +8,15 @@ recording CAN traces.
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 6770
 
+# Every frame sent or received is also broadcast on this multicast group, in the same packet format as the
+# exoserial backend (first byte 0xA = sent to the device, 0xB = received from it, then the 13 frame bytes),
+# so the tools that follow the serial traffic (the test server's CAN log, listener.py, the console's Serial
+# Monitor) show the emulator's traffic the same way.
+MCAST_GROUP = "239.255.67.0" # should be kept in the 239.255.x.x range
+MCAST_PORT = 4000
+SENT_TO_DEVICE = 0xA
+RECEIVED_FROM_DEVICE = 0xB
+
 import logging, struct, crcengine, time, platform, socket
 from ..receiver import *
 from can import BusABC, Message
@@ -72,13 +81,43 @@ class ExoSocketBus(BusABC):
         time.sleep(0.1)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # UDP
         self.sock.connect((UDP_HOST, UDP_PORT))
+
+        # multicast socket for the traffic broadcast (see MCAST_GROUP above). Failing to set it up must not
+        # stop the connection to the emulator.
+        self.mcast_sock = None
+        try:
+            self.mcast_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            self.mcast_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1) # allow localhost loopback
+            self.mcast_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 0) # restrict to this machine
+            self.mcast_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1")) # over loopback
+        except OSError as e:
+            logger.warning("exosocket: not broadcasting the CAN traffic on %s:%s: %s", MCAST_GROUP, MCAST_PORT, e)
+            if self.mcast_sock is not None:
+                self.mcast_sock.close()
+            self.mcast_sock = None
         super().__init__(channel=channel, *args, **kwargs)
+
+    def _broadcast(self, direction, frame):
+        """Send one frame to the multicast group. Never raises: the broadcast is for watching, not for the link."""
+        if self.mcast_sock is None:
+            return
+        packet = bytearray([direction])
+        packet.extend(frame)
+        try:
+            self.mcast_sock.sendto(packet, (MCAST_GROUP, MCAST_PORT))
+        except OSError as e:
+            logger.warning("exosocket: stopped broadcasting the CAN traffic: %s", e)
+            self.mcast_sock.close()
+            self.mcast_sock = None
 
     def shutdown(self):
         """
         Close the serial interface.
         """
         #ae 22 08 40 00 22 02 00 00 00 00 8a f8
+        if self.mcast_sock is not None:
+            self.mcast_sock.close()
+            self.mcast_sock = None
 
     def get_int_q(self):
         return self.int_q
@@ -123,6 +162,7 @@ class ExoSocketBus(BusABC):
         sock_data = bytearray()
         sock_data.extend(byte_msg)
         self.sock.sendto(sock_data, (UDP_HOST, UDP_PORT))
+        self._broadcast(SENT_TO_DEVICE, byte_msg)
         try:
             loguru_logger.log("RAW", self.create_send_msg(byte_msg))
         except Exception as e:
@@ -168,6 +208,7 @@ class ExoSocketBus(BusABC):
             sock_data = bytearray()
             sock_data.append(0xB)
             sock_data.extend(rx_bytes)
+            self._broadcast(RECEIVED_FROM_DEVICE, rx_bytes)
             # received message data okay
             
             msg = Message(
